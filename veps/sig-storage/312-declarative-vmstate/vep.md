@@ -28,7 +28,7 @@ Exposing the PVC in the API makes it discoverable and allows tools to manage it 
 ## Goals
 
 - Declarative API field to reference existing VMState PVCs or template new ones
-- VM migration with full state preservation (TPM, EFI, CBT)
+- VM migration with full state preservation (TPM and EFI. CBT restarts with a full backup when a different VM adopts the PVC)
 - Full VM cloning and templating support
 - Explicit control over PVC properties (size, name, storageClass)
 - Backward compatibility with implicit PVC creation
@@ -110,7 +110,7 @@ Virt-controller populates this for both declarative and implicit paths.
 ### Validation
 
 - At least one of `source` or `volumeClaimTemplate` must be set. They are not mutually exclusive
-- Immutability: `virtualMachineState` fields are immutable after VM creation, except for the template's storage capacity and storageClassName
+- Immutability: `virtualMachineState` fields are immutable after VM creation, except for the template's storage capacity and storageClassName, and adding a template to a VM that only had `source`. Adding or removing `virtualMachineState` on an existing VM is rejected.
 - Volume mode: referenced PVCs must use Filesystem volume mode
 - Template name: `volumeClaimTemplate.metadata.name` is rejected.
 - PVC existence: if a referenced PVC does not exist or is deleted while the VM exists, virt-controller sets a `VirtualMachineStatePVCNotFound` condition on the VM status.
@@ -132,6 +132,8 @@ This VEP introduces a canonical, VM-agnostic layout:
 │   └── efi_vars.fd
 ├── cbt/
 └── meta/
+    ├── layout            # Layout version
+    └── cbt-owner         # UID of the VM that owns cbt/
 ```
 
 The `swtpm-localca/` directory is only written during first boot; on subsequent boots and adoptions, `swtpm_setup` runs with `--not-overwrite` and skips certificate generation.
@@ -146,11 +148,11 @@ PathForSwtpm(vmi)/<vm-uuid>  →  VMStatePVCMountPath/tpm/
 
 Libvirt resolves the UUID directory via the symlink and uses existing state. EFI does not need a symlink as the NVRAM path is directly configurable in domain XML.
 
-This keeps privileges and side effects to a minimum. Creating the symlink with `ln -s` needs no capabilities, and virt-launcher can read it and reach the target volume without a custom SELinux policy. The symlink is ephemeral: it disappears when the pod terminates, and once the initial state is written the PVC itself is never modified.
+This keeps privileges and side effects to a minimum. Creating the symlink with `ln -s` needs no capabilities, and virt-launcher can read it and reach the target volume without a custom SELinux policy. The symlink is ephemeral: it disappears when the pod terminates, and setting it up never modifies the TPM state on the PVC.
 
 ### Legacy PVC Migration
 
-Opting in on an existing VM, by adding `virtualMachineState` that points at a legacy PVC, triggers a one-time normalization: virt-launcher rewrites the legacy layout to the canonical one on first boot. TPM and EFI are handled independently, each guarded by its own idempotency gate so a second boot does nothing.
+A legacy PVC enters the declarative path when a new VM references it through `source`, or when a restore or clone to a different VM moves a legacy VM's state to the declarative API. An existing VM doesn't switch in place, since adding `virtualMachineState` to it is rejected (see [Validation](#validation)). The first declarative boot triggers a one-time normalization: virt-launcher rewrites the legacy layout to the canonical one. TPM and EFI are handled independently, each guarded by its own idempotency gate so a second boot does nothing.
 
 Virt-launcher identifies a legacy VMState PVC by its `persistent-state-for` label, which carries the original VM name (legacy PVCs also use the `persistent-state-for` GenerateName prefix). Virt-controller checks for that label before treating a referenced PVC as a legitimate legacy PVC.
 
@@ -186,7 +188,7 @@ After:
 └── lost+found/
 ```
 
-Once the renames are done virt-launcher creates any missing canonical directories (`/tpm/`, `/efi/`, and so on). From then on both gates are satisfied, so every subsequent boot skips migration entirely.
+Once the renames are done virt-launcher creates any missing canonical directories (`/tpm/`, `/efi/`, and so on). From then on both gates are satisfied, so every subsequent boot skips migration entirely. Normalization never touches `cbt/`.
 
 ### Implicit Persistence When `virtualMachineState` Is Set
 
@@ -294,7 +296,11 @@ virtualMachineState:
 
 ### Migration with State Preservation
 
+Read the state PVC's name from the VM status, stop the VM, and delete it without its dependents:
+
 ```bash
+kubectl get vm original-vm -o jsonpath='{.status.virtualMachineStateVolume.persistentVolumeClaimInfo.claimName}'
+virtctl stop original-vm
 kubectl delete vm original-vm --cascade=orphan
 ```
 
@@ -311,7 +317,7 @@ spec:
           tpm: {}
       virtualMachineState:
         source:
-          name: original-vm-state
+          name: original-vm-state-x7k2p  # the name read from status
 ```
 
 ## Alternatives
@@ -338,7 +344,7 @@ The `DeclarativeVMState` feature gate controls **API admission only**, but not P
 
 - Template creates owned PVC with canonical structure, deleted with VM
 - PVC clone/snapshot: new VM boots with cloned state
-- Legacy migration: PVC auto-normalized to canonical when user adds `virtualMachineState`
+- Legacy migration: a new VM, or a restore or clone target, that references a legacy PVC through `source` gets it normalized to the canonical layout
 - Adoption of existing PVC: new VM boots with existing state.
 
 ## Graduation Requirements
