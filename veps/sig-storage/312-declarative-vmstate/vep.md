@@ -5,7 +5,7 @@
 ### Target releases
 
 - Alpha: v1.10
-- Beta: TBD
+- Beta: v1.11
 - GA: TBD
 
 ### Release Signoff Checklist
@@ -354,7 +354,7 @@ The `DeclarativeVMState` feature gate controls **API admission only**, but not P
 - `DeclarativeVMState` feature gate (opt-in)
 - `virtualMachineState` field in `VirtualMachineInstanceSpec`, `virtualMachineStateVolume` (`VolumeStatus`) in VM/VMI status
 
-### Beta
+### Beta (v1.11)
 
 - Feature gate enabled by default after 1-2 releases
 
